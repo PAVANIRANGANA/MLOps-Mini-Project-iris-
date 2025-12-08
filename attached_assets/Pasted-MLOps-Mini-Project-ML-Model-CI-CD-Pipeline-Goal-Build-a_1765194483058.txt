@@ -1,0 +1,350 @@
+MLOps Mini Project — ML Model CI/CD Pipeline
+
+Goal: Build a small end-to-end MLOps project: train a model, package it in a Docker image, run locally, and set up GitHub Actions to build & push the image to Docker Hub and trigger a deploy on Render. This README gives full code + step‑by‑step commands so you can complete the project end-to-end.
+
+Project overview
+
+We will use the Iris dataset (small and reproducible) to train a scikit-learn classifier, save the trained model, serve predictions via a Flask API, containerize the service with Docker, and set up CI/CD with GitHub Actions that builds and pushes a Docker image to Docker Hub and optionally triggers a Render deployment.
+
+This project demonstrates:
+
+Model training and serialization
+
+Simple Flask inference API
+
+Dockerization of model service
+
+GitHub Actions CI/CD pipeline
+
+How to configure deployment (Render example)
+
+Project structure
+
+mlops-ci-cd/
+├── app/                         # Model serving app
+│   ├── app.py                   # Flask app (inference)
+│   ├── requirements.txt         # Python deps for serving
+│   └── Dockerfile               # Dockerfile to containerize service
+├── train/                       # Model training code
+│   ├── train.py                 # Train + save model
+│   └── requirements.txt         # Python deps for training
+├── .github/
+│   └── workflows/
+│       └── ci-cd.yml            # GitHub Actions workflow
+├── README.md                    # This file
+└── .dockerignore
+
+1) Training code: train/train.py
+
+# train/train.py
+import joblib
+from sklearn.datasets import load_iris
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import classification_report
+import os
+
+MODEL_DIR = os.environ.get("MODEL_DIR", "../app/model")
+os.makedirs(MODEL_DIR, exist_ok=True)
+
+def main():
+    iris = load_iris()
+    X, y = iris.data, iris.target
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+    pipe = Pipeline([
+        ("scaler", StandardScaler()),
+        ("clf", RandomForestClassifier(n_estimators=100, random_state=42))
+    ])
+
+    pipe.fit(X_train, y_train)
+    preds = pipe.predict(X_test)
+
+    print("Classification report:\n", classification_report(y_test, preds))
+
+    model_path = os.path.join(MODEL_DIR, "iris_rf_pipeline.joblib")
+    joblib.dump(pipe, model_path)
+    print(f"Saved model to {model_path}")
+
+if __name__ == '__main__':
+    main()
+
+train/requirements.txt
+
+scikit-learn
+joblib
+
+How to run training locally
+
+# from repository root
+python3 -m venv venv && source venv/bin/activate
+pip install -r train/requirements.txt
+python train/train.py
+
+This saves app/model/iris_rf_pipeline.joblib (relative path). You can change MODEL_DIR env var.
+
+2) Serving app: app/app.py
+
+# app/app.py
+from flask import Flask, request, jsonify
+import joblib
+import numpy as np
+import os
+
+MODEL_PATH = os.environ.get('MODEL_PATH', 'model/iris_rf_pipeline.joblib')
+model = None
+VERSION = os.environ.get('APP_VERSION', '0.0.1')
+
+app = Flask(__name__)
+
+@app.before_first_request
+def load_model():
+    global model
+    model = joblib.load(MODEL_PATH)
+
+@app.route('/health')
+def health():
+    return jsonify({"status": "ok", "version": VERSION})
+
+@app.route('/predict', methods=['POST'])
+def predict():
+    """
+    Expects JSON: {"instances": [[...], [...]]}
+    Returns predicted class index and class name.
+    """
+    data = request.get_json()
+    if not data or 'instances' not in data:
+        return jsonify({"error": "Request must contain 'instances' key with a list of feature lists."}), 400
+
+    instances = np.array(data['instances'])
+    preds = model.predict(instances)
+    # if a pipeline, the model likely has .steps[0][1] etc. We'll include class names
+    try:
+        class_names = model.classes_.tolist()
+    except Exception:
+        class_names = None
+
+    result = []
+    for p in preds:
+        item = {"predicted_class": int(p)}
+        if class_names:
+            item["predicted_label"] = class_names[int(p)]
+        result.append(item)
+
+    return jsonify({"predictions": result})
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 8080)))
+
+app/requirements.txt
+
+flask
+joblib
+scikit-learn
+numpy
+
+3) Dockerfile: app/Dockerfile
+
+FROM python:3.11-slim
+
+# Create app directory
+WORKDIR /usr/src/app
+
+# Install dependencies
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy app code
+COPY . .
+
+# Expose port
+EXPOSE 8080
+
+# Run
+CMD ["python", "app.py"]
+
+.dockerignore
+
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+env/
+venv/
+*.joblib
+*.pickle
+.git
+.gitignore
+
+Important: The Docker build context should include app/ and model/ (model binary). We'll commit the trained model to app/model/ for simplicity (small demo). In real projects, model artifacts are stored in an artifact store (S3, MLflow) and downloaded during build or at container start.
+
+4) Local Docker build & run
+
+Train model so app/model/iris_rf_pipeline.joblib exists (run python train/train.py).
+
+Build Docker image from app/ directory:
+
+# from repo root
+cd app
+docker build -t your-dockerhub-username/iris-ml-service:0.0.1 .
+
+Run container locally:
+
+docker run -p 8080:8080 your-dockerhub-username/iris-ml-service:0.0.1
+
+Test prediction:
+
+curl -X POST http://localhost:8080/predict \
+  -H 'Content-Type: application/json' \
+  -d '{"instances": [[5.1, 3.5, 1.4, 0.2], [6.2,3.4,5.4,2.3]]}'
+
+You should receive JSON with predictions.
+
+5) GitHub Actions workflow: .github/workflows/ci-cd.yml
+
+This workflow runs on push to main (change as needed). It will:
+
+Check out the code
+
+Build Docker image
+
+Log in to Docker Hub (using secrets)
+
+Push image to Docker Hub
+
+(Optional) Trigger Render deploy via their API using a deploy hook
+
+name: CI-CD (Docker Build -> Docker Hub -> Render)
+
+on:
+  push:
+    branches: [ main ]
+
+jobs:
+  build_and_push:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Set up QEMU (for cross-platform builds)
+      uses: docker/setup-qemu-action@v2
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v2
+
+    - name: Login to Docker Hub
+      uses: docker/login-action@v2
+      with:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+    - name: Build and push Docker image
+      uses: docker/build-push-action@v4
+      with:
+        context: ./app
+        push: true
+        tags: ${{ secrets.DOCKERHUB_USERNAME }}/iris-ml-service:latest
+
+    - name: Trigger Render deploy (optional)
+      if: ${{ secrets.RENDER_SERVICE_ID && secrets.RENDER_API_KEY }}
+      run: |
+        echo "Triggering Render deploy..."
+        curl -X POST \
+          -H "Accept: application/json" \
+          -H "Authorization: Bearer ${{ secrets.RENDER_API_KEY }}" \
+          "https://api.render.com/v1/services/${{ secrets.RENDER_SERVICE_ID }}/deploys"
+
+Secrets to set on GitHub repository:
+
+DOCKERHUB_USERNAME – your Docker Hub username
+
+DOCKERHUB_TOKEN – Docker Hub access token (create from Docker Hub security settings)
+
+RENDER_API_KEY – (optional) Render account API key
+
+RENDER_SERVICE_ID – (optional) Render service id where to trigger deploy
+
+6) Deploy options
+
+Option A: Render (recommended for simplicity)
+
+Create a new Web Service on Render using Docker image from Docker Hub: your-dockerhub-username/iris-ml-service:latest.
+
+Or create service from Git repo and Render will build the image itself.
+
+If using Docker Hub image, set the service to auto-deploy from Docker Hub image or set up the GitHub Actions trigger to call Render API (see workflow).
+
+Option B: Heroku (container-based)
+
+Use heroku container:push web and heroku container:release web after logging in. You can also use GitHub Actions to push to Heroku.
+
+Option C: AWS ECS / GCP Cloud Run
+
+Push image to ECR / GCR or Docker Hub and then create a service.
+
+7) How to configure GitHub repository (step-by-step)
+
+Initialize a new Git repo and push to GitHub:
+
+git init
+git add .
+git commit -m "Initial: MLOps CI/CD demo"
+git branch -M main
+git remote add origin git@github.com:YOUR_USER/mlops-ci-cd.git
+git push -u origin main
+
+In GitHub Repo -> Settings -> Secrets and variables -> Actions -> New repository secret:
+
+Add DOCKERHUB_USERNAME and DOCKERHUB_TOKEN.
+
+(Optional) Add RENDER_API_KEY and RENDER_SERVICE_ID if using Render deployment.
+
+Push changes — GitHub Actions will run and build/push the Docker image.
+
+8) Testing & verification
+
+Check Actions tab for the CI-CD workflow run
+
+Confirm Docker image is visible under your Docker Hub repository
+
+Check Render or target platform for new deployment
+
+Use the /health and /predict endpoints to validate
+
+9) Improvements & production notes
+
+Model registry: Use MLflow / S3 to store model artifacts instead of committing binaries.
+
+Versioning: Tag images with git SHA or semantic version in the workflow: tags: user/iris:${{ github.sha }}
+
+Security: Keep secrets in GitHub Secrets; consider rotating tokens.
+
+Tests: Add unit tests and integration tests (e.g., test that /predict returns expected shape).
+
+Logging & monitoring: Integrate Prometheus / Grafana or use a hosted platform.
+
+Blue/Green deploys: For zero downtime, use cloud provider features.
+
+10) Quick checklist to get the project running (summary)
+
+Clone repo
+
+Create virtual env and run pip install -r train/requirements.txt
+
+python train/train.py (creates model under app/model/)
+
+cd app and docker build -t <your-user>/iris-ml-service:0.0.1 .
+
+docker run -p 8080:8080 <your-user>/iris-ml-service:0.0.1
+
+Test curl on http://localhost:8080/predict
+
+Push repo to GitHub and set repository secrets
+
+Confirm GitHub Actions built & pushed image
+
+Deploy with Render/Heroku/ECS
